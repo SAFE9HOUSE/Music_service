@@ -219,5 +219,9 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
+# GO/Docker
+streaming_service/
+uploads/
+
 # Streamlit
 .streamlit/secrets.toml

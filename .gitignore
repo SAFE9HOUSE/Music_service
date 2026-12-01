@@ -24,6 +24,7 @@ share/python-wheels/
 *.egg-info/
 .installed.cfg
 *.egg
+*.pyc
 MANIFEST
 
 # PyInstaller
@@ -204,7 +205,7 @@ cython_debug/
 #   can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
 #   and can be added to the global gitignore or merged into this file. However, if you prefer, you
 #   could uncomment the following to ignore the entire vscode folder
-# .vscode/
+.vscode/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 
@@ -220,8 +221,11 @@ marimo/_lsp/
 __marimo__/
 
 # GO/Docker
-streaming_service/
+streaming-service/streaming-service
 uploads/
+
+# macOS
+.DS_Store
 
 # Streamlit
 .streamlit/secrets.toml

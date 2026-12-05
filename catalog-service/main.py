@@ -69,8 +69,10 @@ def get_current_user(
 
 # ---------- Схемы ----------
 class TrackIn(BaseModel):
-    artist_id: int
+    artist_id: Optional[int] = None
+    artist_name: Optional[str] = None
     album_id: Optional[int] = None
+    album_title: Optional[str] = None
     title: str = Field(min_length=1, max_length=255)
     duration_sec: Optional[int] = None
     lyrics: Optional[str] = None
@@ -161,15 +163,42 @@ async def get_track(track_id: int):
 async def create_track(body: TrackIn):
     # внутренний вызов от streaming-service (ФТ 2.11) — без JWT
     async with pool.acquire() as conn:
-        artist = await conn.fetchval("SELECT 1 FROM artists WHERE id=$1", body.artist_id)
-        if not artist:
-            raise HTTPException(400, "artist not found")
+        artist_id = body.artist_id
+        if not artist_id:
+            if not body.artist_name:
+                raise HTTPException(400, "artist_id or artist_name required")
+            # найти или создать исполнителя по имени
+            row = await conn.fetchrow(
+                "SELECT id FROM artists WHERE name=$1", body.artist_name
+            )
+            if row:
+                artist_id = row["id"]
+            else:
+                artist_id = await conn.fetchval(
+                    "INSERT INTO artists (name) VALUES ($1) RETURNING id",
+                    body.artist_name,
+                )
+
+        album_id = body.album_id
+        if not album_id and body.album_title:
+            row = await conn.fetchrow(
+                "SELECT id FROM albums WHERE artist_id=$1 AND title=$2",
+                artist_id, body.album_title,
+            )
+            if row:
+                album_id = row["id"]
+            else:
+                album_id = await conn.fetchval(
+                    "INSERT INTO albums (artist_id, title) VALUES ($1,$2) RETURNING id",
+                    artist_id, body.album_title,
+                )
+
         row = await conn.fetchrow(
             """INSERT INTO tracks
                (artist_id, album_id, title, duration_sec, lyrics, file_path, uploaded_by)
                VALUES ($1,$2,$3,$4,$5,$6,$7)
                RETURNING id, title, artist_id, album_id""",
-            body.artist_id, body.album_id, body.title,
+            artist_id, album_id, body.title,
             body.duration_sec, body.lyrics, body.file_path, body.uploaded_by,
         )
     return ok(dict(row))

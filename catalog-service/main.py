@@ -1,7 +1,347 @@
-from fastapi import FastAPI
+import os
+from typing import Optional
 
-app = FastAPI(title="catalog-service")
+import asyncpg
+import redis.asyncio as aioredis
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jose import JWTError, jwt
+from pydantic import BaseModel, Field
 
+DATABASE_URL = os.environ["DATABASE_URL"]
+REDIS_URL = os.environ["REDIS_URL"]
+JWT_SECRET = os.environ["JWT_SECRET"]
+JWT_ALG = os.getenv("JWT_ALG", "HS256")
+
+bearer = HTTPBearer(auto_error=False)
+
+app = FastAPI(title="catalog-service", root_path="/api/catalog")
+
+pool: asyncpg.Pool | None = None
+redis: aioredis.Redis | None = None
+
+
+@app.on_event("startup")
+async def startup():
+    global pool, redis
+    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+    redis = aioredis.from_url(REDIS_URL, decode_responses=True)
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    if pool:
+        await pool.close()
+    if redis:
+        await redis.close()
+
+
+def ok(data=None):
+    return {"status": "success", "data": data, "error": None, "content": None}
+
+
+def err(code: int, error: str, content: str | None = None):
+    return JSONResponse(
+        status_code=code,
+        content={"status": "error", "data": None, "error": error, "content": content},
+    )
+
+
+@app.exception_handler(HTTPException)
+async def http_exc_handler(request: Request, exc: HTTPException):
+    return err(exc.status_code, exc.detail)
+
+
+def get_current_user(
+    creds: HTTPAuthorizationCredentials | None = Depends(bearer),
+) -> dict:
+    if creds is None:
+        raise HTTPException(401, "unauthorized")
+    try:
+        payload = jwt.decode(creds.credentials, JWT_SECRET, algorithms=[JWT_ALG])
+    except JWTError:
+        raise HTTPException(401, "invalid token")
+    if payload.get("type") != "access":
+        raise HTTPException(401, "invalid token type")
+    return {"id": int(payload["sub"]), "email": payload["email"]}
+
+
+# ---------- Схемы ----------
+class TrackIn(BaseModel):
+    artist_id: int
+    album_id: Optional[int] = None
+    title: str = Field(min_length=1, max_length=255)
+    duration_sec: Optional[int] = None
+    lyrics: Optional[str] = None
+    file_path: Optional[str] = None
+    uploaded_by: Optional[int] = None
+
+
+class PlaylistIn(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+
+
+class PlaylistTrackIn(BaseModel):
+    track_id: int
+
+
+# ---------- Health ----------
 @app.get("/health")
 async def health():
-    return {"status": "success", "data": {"service": "catalog"}, "error": None, "content": None}
+    return ok({"service": "catalog"})
+
+
+# ---------- Артисты / альбомы / треки ----------
+@app.get("/artists/{artist_id}")
+async def get_artist(artist_id: int):
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, name, description, image_url FROM artists WHERE id=$1",
+            artist_id,
+        )
+    if not row:
+        raise HTTPException(404, "artist not found")
+    return ok(dict(row))
+
+
+@app.get("/artists/{artist_id}/albums")
+async def get_artist_albums(artist_id: int):
+    async with pool.acquire() as conn:
+        exists = await conn.fetchval("SELECT 1 FROM artists WHERE id=$1", artist_id)
+        if not exists:
+            raise HTTPException(404, "artist not found")
+        rows = await conn.fetch(
+            """SELECT a.id, a.title, a.release_year, a.cover_url,
+                      (SELECT COUNT(*) FROM tracks t WHERE t.album_id = a.id) AS tracks_count
+               FROM albums a WHERE a.artist_id=$1 ORDER BY a.release_year""",
+            artist_id,
+        )
+    return ok([dict(r) for r in rows])
+
+
+@app.get("/albums/{album_id}")
+async def get_album(album_id: int):
+    async with pool.acquire() as conn:
+        album = await conn.fetchrow(
+            "SELECT id, artist_id, title, release_year, cover_url FROM albums WHERE id=$1",
+            album_id,
+        )
+        if not album:
+            raise HTTPException(404, "album not found")
+        tracks = await conn.fetch(
+            """SELECT id, title, duration_sec FROM tracks
+               WHERE album_id=$1 ORDER BY id""",
+            album_id,
+        )
+    data = dict(album)
+    data["tracks"] = [dict(t) for t in tracks]
+    return ok(data)
+
+
+@app.get("/tracks/{track_id}")
+async def get_track(track_id: int):
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT t.id, t.title, t.duration_sec, t.lyrics, t.file_path,
+                      t.artist_id, ar.name AS artist_name,
+                      t.album_id, al.title AS album_title
+               FROM tracks t
+               JOIN artists ar ON ar.id = t.artist_id
+               LEFT JOIN albums al ON al.id = t.album_id
+               WHERE t.id=$1""",
+            track_id,
+        )
+    if not row:
+        raise HTTPException(404, "track not found")
+    return ok(dict(row))
+
+
+@app.post("/tracks")
+async def create_track(body: TrackIn):
+    # внутренний вызов от streaming-service (ФТ 2.11) — без JWT
+    async with pool.acquire() as conn:
+        artist = await conn.fetchval("SELECT 1 FROM artists WHERE id=$1", body.artist_id)
+        if not artist:
+            raise HTTPException(400, "artist not found")
+        row = await conn.fetchrow(
+            """INSERT INTO tracks
+               (artist_id, album_id, title, duration_sec, lyrics, file_path, uploaded_by)
+               VALUES ($1,$2,$3,$4,$5,$6,$7)
+               RETURNING id, title, artist_id, album_id""",
+            body.artist_id, body.album_id, body.title,
+            body.duration_sec, body.lyrics, body.file_path, body.uploaded_by,
+        )
+    return ok(dict(row))
+
+
+# ---------- Плейлисты ----------
+@app.get("/playlists")
+async def list_playlists(user: dict = Depends(get_current_user)):
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT p.id, p.title, p.created_at,
+                      (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id) AS tracks_count
+               FROM playlists p WHERE p.user_id=$1 ORDER BY p.created_at DESC""",
+            user["id"],
+        )
+    return ok([dict(r) for r in rows])
+
+
+@app.post("/playlists")
+async def create_playlist(body: PlaylistIn, user: dict = Depends(get_current_user)):
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO playlists (user_id, title) VALUES ($1,$2) RETURNING id, title, created_at",
+            user["id"], body.title,
+        )
+    return ok(dict(row))
+
+
+@app.put("/playlists/{playlist_id}")
+async def rename_playlist(
+    playlist_id: int, body: PlaylistIn, user: dict = Depends(get_current_user)
+):
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT user_id FROM playlists WHERE id=$1", playlist_id
+        )
+        if not row:
+            raise HTTPException(404, "playlist not found")
+        if row["user_id"] != user["id"]:
+            raise HTTPException(403, "forbidden")
+        updated = await conn.fetchrow(
+            "UPDATE playlists SET title=$1 WHERE id=$2 RETURNING id, title",
+            body.title, playlist_id,
+        )
+    return ok(dict(updated))
+
+
+@app.delete("/playlists/{playlist_id}")
+async def delete_playlist(playlist_id: int, user: dict = Depends(get_current_user)):
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT user_id FROM playlists WHERE id=$1", playlist_id
+        )
+        if not row:
+            raise HTTPException(404, "playlist not found")
+        if row["user_id"] != user["id"]:
+            raise HTTPException(403, "forbidden")
+        await conn.execute("DELETE FROM playlists WHERE id=$1", playlist_id)
+    return ok({"message": "deleted"})
+
+
+@app.get("/playlists/{playlist_id}")
+async def get_playlist(playlist_id: int, user: dict = Depends(get_current_user)):
+    async with pool.acquire() as conn:
+        pl = await conn.fetchrow(
+            "SELECT id, user_id, title, created_at FROM playlists WHERE id=$1",
+            playlist_id,
+        )
+        if not pl:
+            raise HTTPException(404, "playlist not found")
+        if pl["user_id"] != user["id"]:
+            raise HTTPException(403, "forbidden")
+        tracks = await conn.fetch(
+            """SELECT t.id, t.title, t.duration_sec, pt.position
+               FROM playlist_tracks pt
+               JOIN tracks t ON t.id = pt.track_id
+               WHERE pt.playlist_id=$1 ORDER BY pt.position""",
+            playlist_id,
+        )
+    data = dict(pl)
+    data.pop("user_id", None)
+    data["tracks"] = [dict(t) for t in tracks]
+    return ok(data)
+
+
+@app.post("/playlists/{playlist_id}/tracks")
+async def add_track_to_playlist(
+    playlist_id: int, body: PlaylistTrackIn, user: dict = Depends(get_current_user)
+):
+    async with pool.acquire() as conn:
+        pl = await conn.fetchrow(
+            "SELECT user_id FROM playlists WHERE id=$1", playlist_id
+        )
+        if not pl:
+            raise HTTPException(404, "playlist not found")
+        if pl["user_id"] != user["id"]:
+            raise HTTPException(403, "forbidden")
+        track = await conn.fetchval("SELECT 1 FROM tracks WHERE id=$1", body.track_id)
+        if not track:
+            raise HTTPException(404, "track not found")
+        pos = await conn.fetchval(
+            "SELECT COALESCE(MAX(position), 0) + 1 FROM playlist_tracks WHERE playlist_id=$1",
+            playlist_id,
+        )
+        try:
+            await conn.execute(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES ($1,$2,$3)",
+                playlist_id, body.track_id, pos,
+            )
+        except asyncpg.UniqueViolationError:
+            raise HTTPException(409, "track already in playlist")
+    return ok({"message": "added", "position": pos})
+
+
+@app.delete("/playlists/{playlist_id}/tracks/{track_id}")
+async def remove_track_from_playlist(
+    playlist_id: int, track_id: int, user: dict = Depends(get_current_user)
+):
+    async with pool.acquire() as conn:
+        pl = await conn.fetchrow(
+            "SELECT user_id FROM playlists WHERE id=$1", playlist_id
+        )
+        if not pl:
+            raise HTTPException(404, "playlist not found")
+        if pl["user_id"] != user["id"]:
+            raise HTTPException(403, "forbidden")
+        result = await conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id=$1 AND track_id=$2",
+            playlist_id, track_id,
+        )
+    if result == "DELETE 0":
+        raise HTTPException(404, "track not in playlist")
+    return ok({"message": "removed"})
+
+
+# ---------- Библиотека ----------
+@app.get("/library")
+async def get_library(user: dict = Depends(get_current_user)):
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT t.id, t.title, t.duration_sec, ul.added_at
+               FROM user_library ul
+               JOIN tracks t ON t.id = ul.track_id
+               WHERE ul.user_id=$1 ORDER BY ul.added_at DESC""",
+            user["id"],
+        )
+    return ok([dict(r) for r in rows])
+
+
+@app.post("/library/{track_id}")
+async def add_to_library(track_id: int, user: dict = Depends(get_current_user)):
+    async with pool.acquire() as conn:
+        track = await conn.fetchval("SELECT 1 FROM tracks WHERE id=$1", track_id)
+        if not track:
+            raise HTTPException(404, "track not found")
+        try:
+            await conn.execute(
+                "INSERT INTO user_library (user_id, track_id) VALUES ($1,$2)",
+                user["id"], track_id,
+            )
+        except asyncpg.UniqueViolationError:
+            raise HTTPException(409, "already in library")
+    return ok({"message": "added"})
+
+
+@app.delete("/library/{track_id}")
+async def remove_from_library(track_id: int, user: dict = Depends(get_current_user)):
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            "DELETE FROM user_library WHERE user_id=$1 AND track_id=$2",
+            user["id"], track_id,
+        )
+    if result == "DELETE 0":
+        raise HTTPException(404, "not in library")
+    return ok({"message": "removed"})

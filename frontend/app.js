@@ -96,14 +96,6 @@ function showApp() {
   $('#auth-screen').classList.add('hidden');
   $('#app').classList.remove('hidden');
   $('#username-display').textContent = state.username || '';
-
-  // сброс навигации на «Главную»
-  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-  const homeBtn = document.querySelector('.nav-btn[data-view="home"]');
-  if (homeBtn) homeBtn.classList.add('active');
-  state.currentView = 'home';
-
-  loadHome();
 }
 
 $('#tab-login').onclick = () => {
@@ -200,6 +192,7 @@ $('#logout-btn').onclick = async () => {
   localStorage.removeItem('currentTrack');
   localStorage.removeItem('queue');
   localStorage.removeItem('queueIndex');
+  localStorage.removeItem('currentView');
   
   // сброс навигации
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
@@ -214,6 +207,7 @@ document.querySelectorAll('.nav-btn').forEach((btn) => {
     btn.classList.add('active');
     const view = btn.dataset.view;
     state.currentView = view;
+    localStorage.setItem('currentView', view); 
     if (view === 'home') loadHome();
     if (view === 'library') loadLibrary();
     if (view === 'playlists') loadPlaylists();
@@ -222,14 +216,57 @@ document.querySelectorAll('.nav-btn').forEach((btn) => {
 });
 
 // ---------- home / search ----------
-async function loadHome() {
+let homePage = 1;
+const HOME_LIMIT = 50;
+
+async function loadHome(page = 1) {
+  homePage = page;
   $('#content').innerHTML = '<div class="placeholder">Загрузка...</div>';
   try {
-    const data = await api('/search/search?q=a&type=track&page=1&limit=20');
-    renderTracks(data.results || []);
+    const offset = (page - 1) * HOME_LIMIT;
+    const data = await api(`/catalog/tracks?limit=${HOME_LIMIT}&offset=${offset}`);
+    renderTracks(data.items || []);
+    renderPagination(data.total, page, HOME_LIMIT);
   } catch (err) {
     $('#content').innerHTML = `<div class="error-box">${err.message}</div>`;
   }
+}
+
+function renderPagination(total, currentPage, limit) {
+  const totalPages = Math.ceil(total / limit);
+  if (totalPages <= 1) return;
+
+  const nav = el('div', 'pagination');
+
+  if (currentPage > 1) {
+    const prev = el('button', 'btn-ghost', '← Назад');
+    prev.onclick = () => loadHome(currentPage - 1);
+    nav.appendChild(prev);
+  }
+
+  for (let p = 1; p <= totalPages; p++) {
+    // эллипсис для длинных списков
+    if (totalPages > 7 && Math.abs(p - currentPage) > 2 && p !== 1 && p !== totalPages) {
+      if (p === 2 || p === totalPages - 1) {
+        const dots = el('span', '', '…');
+        dots.style.padding = '0 6px';
+        dots.style.color = 'var(--text-dim)';
+        nav.appendChild(dots);
+      }
+      continue;
+    }
+    const btn = el('button', p === currentPage ? 'btn-accent' : 'btn-ghost', String(p));
+    btn.onclick = () => loadHome(p);
+    nav.appendChild(btn);
+  }
+
+  if (currentPage < totalPages) {
+    const next = el('button', 'btn-ghost', 'Вперёд →');
+    next.onclick = () => loadHome(currentPage + 1);
+    nav.appendChild(next);
+  }
+
+  $('#content').appendChild(nav);
 }
 
 $('#search-btn').onclick = doSearch;
@@ -681,6 +718,10 @@ document.addEventListener('keydown', (e) => {
       state.username = me.username;
       await refreshLibraryIds();
       showApp();
+      
+      const savedView = localStorage.getItem('currentView') || 'home';
+      const btn = document.querySelector(`.nav-btn[data-view="${savedView}"]`);
+      if (btn) btn.click();   
     } catch (_) {
       state.token = null;
       localStorage.removeItem('token');
@@ -712,7 +753,6 @@ document.addEventListener('keydown', (e) => {
           audio.currentTime = Math.min(savedTime, audio.duration - 1);
         }, { once: true });
       }
-      // ← КОНЕЦ
     } catch (_) {}
   }
 
@@ -729,4 +769,4 @@ window.addEventListener('beforeunload', () => {
   if (audio.src && !audio.paused) {
     localStorage.setItem('currentTime', String(audio.currentTime));
   }
-})();
+}); 

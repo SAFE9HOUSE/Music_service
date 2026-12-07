@@ -374,3 +374,25 @@ async def remove_from_library(track_id: int, user: dict = Depends(get_current_us
     if result == "DELETE 0":
         raise HTTPException(404, "not in library")
     return ok({"message": "removed"})
+
+@app.get("/tracks")
+async def list_tracks(limit: int = 50, offset: int = 0):
+    async with pool.acquire() as conn:
+        total = await conn.fetchval("SELECT COUNT(*) FROM tracks")
+        rows = await conn.fetch(
+            """SELECT t.id, t.title, t.duration_sec, t.lyrics,
+                      ar.id AS artist_id, ar.name AS artist_name,
+                      al.id AS album_id, al.title AS album_title
+               FROM tracks t
+               JOIN artists ar ON ar.id = t.artist_id
+               LEFT JOIN albums al ON al.id = t.album_id
+               ORDER BY t.created_at DESC
+               LIMIT $1 OFFSET $2""",
+            limit, offset,
+        )
+    return ok({
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [dict(r) for r in rows],
+    })

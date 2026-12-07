@@ -229,3 +229,7 @@ uploads/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Seed audio (generated)
+seed/*.wav
+seed/*.mp3

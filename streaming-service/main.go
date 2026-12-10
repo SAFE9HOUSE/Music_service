@@ -209,8 +209,9 @@ func uploadTrack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
-	if err := r.ParseMultipartForm(maxUpload); err != nil {
+	const multipartOverhead = 64 * 1024
+	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+maxCoverBytes+multipartOverhead)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		fail(w, 400, "file too large or bad multipart")
 		return
 	}
@@ -234,10 +235,19 @@ func uploadTrack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+	if header.Size > maxUpload {
+		fail(w, http.StatusRequestEntityTooLarge, "audio file too large")
+		return
+	}
 
 	ext := strings.ToLower(filepath.Ext(header.Filename))
 	if ext != ".mp3" && ext != ".flac" && ext != ".wav" {
 		fail(w, 400, "only mp3, flac, wav allowed")
+		return
+	}
+
+	cover, validCover := readTrackCover(w, r)
+	if !validCover {
 		return
 	}
 
@@ -253,11 +263,25 @@ func uploadTrack(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "cannot save file")
 		return
 	}
+	uploaded := false
+	defer func() {
+		if !uploaded {
+			os.Remove(fullPath)
+			os.Remove(fullPath + coverSuffix)
+		}
+	}()
+
 	size, err := io.Copy(dst, file)
-	dst.Close()
-	if err != nil {
+	closeErr := dst.Close()
+	if err != nil || closeErr != nil {
 		fail(w, 500, "write error")
 		return
+	}
+	if cover != nil {
+		if err := os.WriteFile(fullPath+coverSuffix, cover, 0o644); err != nil {
+			fail(w, http.StatusInternalServerError, "Не удалось сохранить обложку")
+			return
+		}
 	}
 
 	duration := detectDuration(fullPath, ext)
@@ -292,6 +316,10 @@ func uploadTrack(w http.ResponseWriter, r *http.Request) {
 			trackID = int(id)
 		}
 	}
+	if trackID <= 0 {
+		fail(w, 502, "catalog did not return a track id")
+		return
+	}
 
 	ctx := r.Context()
 	_, err = db.Exec(ctx,
@@ -304,6 +332,7 @@ func uploadTrack(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "db error")
 		return
 	}
+	uploaded = true
 
 	ok(w, map[string]any{
 		"track_id": trackID,
@@ -368,8 +397,12 @@ func deleteTrack(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "forbidden")
 		return
 	}
-	db.Exec(ctx, "DELETE FROM track_files WHERE track_id=$1", trackID)
+	if _, err := db.Exec(ctx, "DELETE FROM track_files WHERE track_id=$1", trackID); err != nil {
+		fail(w, 500, "db error")
+		return
+	}
 	os.Remove(path)
+	os.Remove(path + coverSuffix)
 	rdb.Del(ctx, fmt.Sprintf("plays:%d", trackID))
 	ok(w, map[string]string{"message": "deleted"})
 }
@@ -386,6 +419,8 @@ func router(w http.ResponseWriter, r *http.Request) {
 		downloadTrack(w, r)
 	case strings.HasPrefix(p, "/tracks/") && strings.HasSuffix(p, "/plays"):
 		playsCount(w, r)
+	case strings.HasPrefix(p, "/tracks/") && strings.HasSuffix(p, "/cover"):
+		trackCover(w, r)
 	case p == "/upload":
 		uploadTrack(w, r)
 	case strings.HasPrefix(p, "/tracks/") && r.Method == http.MethodDelete:

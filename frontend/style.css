@@ -211,6 +211,20 @@ body.ready { visibility: visible; }
 }
 .placeholder { color: var(--text-dim); text-align: center; margin-top: 60px; }
 
+.search-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 24px;
+  color: var(--text-dim);
+}
+.search-pagination button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* ===== CARDS ===== */
 .cards-grid {
   display: grid;

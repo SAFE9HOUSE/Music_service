@@ -340,13 +340,25 @@ function renderTracks(tracks) {
   tracks.forEach((t) => {
     const card = el('div', 'card');
     card.innerHTML = `
-      <div class="card-cover" style="background:${coverGradient(t.id)}">${coverLetter(t.title)}</div>
+      <div class="card-cover" style="background:${coverGradient(t.id)}">${escapeHtml(coverLetter(t.title))}</div>
       <div class="card-title">${escapeHtml(t.title)}</div>
       <div class="card-sub">${escapeHtml(t.artist_name || '')}</div>
       <div class="card-actions">
         <button class="play-btn" title="Играть">▶</button>
         <button class="like-btn" title="В библиотеку">♡</button>
       </div>`;
+    const cover = card.querySelector('.card-cover');
+    const image = el('img', 'track-cover-image');
+    image.alt = '';
+    image.loading = 'lazy';
+    image.onload = () => {
+      cover.replaceChildren(image);
+      image.classList.add('loaded');
+    };
+    image.onerror = () => image.remove();
+    image.src = `${API}/stream/tracks/${t.id}/cover`;
+    cover.appendChild(image);
+
     card.querySelector('.play-btn').onclick = (e) => {
       e.stopPropagation();
       playTrack(t, tracks, tracks.indexOf(t));
@@ -669,6 +681,7 @@ function loadUploadForm() {
       <div class="form-row"><label>Исполнитель</label><input id="up-artist" required></div>
       <div class="form-row"><label>Текст песни (опционально)</label><textarea id="up-lyrics" rows="3"></textarea></div>
       <div class="form-row"><label>Файл (mp3, flac, wav, ≤50 МБ)</label><input type="file" id="up-file" accept=".mp3,.flac,.wav" required></div>
+      <div class="form-row"><label for="up-cover">Обложка (необязательно, JPG или PNG до 5 МБ)</label><input type="file" id="up-cover" accept="image/jpeg,image/png,.jpg,.jpeg,.png"></div>
       <div class="checkbox-row"><input type="checkbox" id="up-rights"><label for="up-rights">Подтверждаю наличие прав на публикацию</label></div>
       <p class="auth-error" id="up-error" style="text-align:left; margin-bottom:10px"></p>
       <button type="submit" class="btn-accent">Загрузить</button>
@@ -677,12 +690,18 @@ function loadUploadForm() {
     e.preventDefault();
     $('#up-error').textContent = '';
     if (!$('#up-rights').checked) { $('#up-error').textContent = 'Подтвердите права'; return; }
+    const cover = $('#up-cover').files[0];
+    if (cover && cover.size > 5 * 1024 * 1024) {
+      $('#up-error').textContent = 'Обложка должна быть не больше 5 МБ';
+      return;
+    }
     const fd = new FormData();
     fd.append('title', $('#up-title').value.trim());
     fd.append('artist', $('#up-artist').value.trim());
     fd.append('lyrics', $('#up-lyrics').value.trim());
     fd.append('rights_confirmed', 'true');
     fd.append('file', $('#up-file').files[0]);
+    if (cover) fd.append('cover', cover);
     try {
       const res = await api('/stream/upload', { method: 'POST', body: fd });
       $('#content').innerHTML = `

@@ -371,6 +371,10 @@ input[type="range"] { accent-color: var(--accent); }
 /* ===== FORMS / MISC ===== */
 .page-title { font-size: 22px; font-weight: 700; margin-bottom: 20px; }
 .form-row { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.user-management { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
+.user-form { cursor: default; }
+.user-account-label { margin-bottom: 14px; overflow-wrap: anywhere; }
+#track-management { margin-top: 20px; }
 .form-row label { font-size: 13px; color: var(--text-dim); }
 .form-row input, .form-row textarea {
   padding: 10px 14px;

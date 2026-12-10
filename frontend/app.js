@@ -272,18 +272,62 @@ function renderPagination(total, currentPage, limit) {
 $('#search-btn').onclick = doSearch;
 $('#search-input').onkeydown = (e) => { if (e.key === 'Enter') doSearch(); };
 
-async function doSearch() {
+function doSearch() {
   const q = $('#search-input').value.trim();
   const type = $('#search-type').value;
   if (!q) return;
-  $('#content').innerHTML = '<div class="placeholder">Поиск...</div>';
+  return loadSearchPage(q, type, 1);
+}
+
+async function loadSearchPage(q, type, page, loadingText = 'Поиск...') {
+  const content = $('#content');
+  const loading = el('div', 'placeholder', loadingText);
+  content.replaceChildren(loading);
+
+  const params = new URLSearchParams({
+    q,
+    type,
+    page: String(page),
+    limit: String(SEARCH_LIMIT),
+  });
+
   try {
-    const data = await api(`/search/search?q=${encodeURIComponent(q)}&type=${type}&page=1&limit=20`);
+    const data = await api(`/search/search?${params}`);
+    if (loading.parentNode !== content) return;
+
     if (type === 'artist') renderArtists(data.results || []);
     else renderTracks(data.results || []);
+
+    renderSearchPagination(data.total, page, (nextPage) => {
+      return loadSearchPage(q, type, nextPage, loadingText);
+    });
   } catch (err) {
-    $('#content').innerHTML = `<div class="error-box">${err.message}</div>`;
+    if (loading.parentNode !== content) return;
+    const error = el('div', 'error-box');
+    error.textContent = err.message;
+    content.replaceChildren(error);
   }
+}
+
+function renderSearchPagination(total, page, onPageChange) {
+  const totalPages = Math.ceil(total / SEARCH_LIMIT);
+  if (totalPages <= 1) return;
+
+  const nav = el('nav', 'search-pagination');
+  nav.setAttribute('aria-label', 'Страницы списка');
+
+  const prev = el('button', 'btn-ghost', '← Назад');
+  prev.disabled = page === 1;
+  prev.onclick = () => onPageChange(page - 1);
+
+  const status = el('span', '', `Страница ${page} из ${totalPages}`);
+
+  const next = el('button', 'btn-ghost', 'Вперёд →');
+  next.disabled = page >= totalPages;
+  next.onclick = () => onPageChange(page + 1);
+
+  nav.append(prev, status, next);
+  $('#content').appendChild(nav);
 }
 
 // ---------- render: tracks ----------

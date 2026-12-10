@@ -483,3 +483,14 @@ input[type="range"] { accent-color: var(--accent); }
   display: flex; align-items: center; justify-content: center;
 }
 .btn-skip:hover { color: var(--text); }
+
+.pagination {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  margin-top: 24px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.pagination button { min-width: 40px; padding: 8px 14px; }
+.pagination .btn-accent { font-weight: 600; }

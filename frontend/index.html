@@ -18,7 +18,7 @@
     </div>
 
     <form id="form-login" class="auth-form">
-      <input type="email" id="login-email" placeholder="Email" required>
+      <input type="text" id="login-email" placeholder="Email или логин" autocomplete="username" required>
       <input type="password" id="login-password" placeholder="Пароль" required>
       <button type="submit" class="btn-accent">Войти</button>
       <p class="auth-error" id="login-error"></p>
@@ -62,7 +62,8 @@
         <button class="nav-btn active" data-view="home">🏠 Главная</button>
         <button class="nav-btn" data-view="library">📚 Библиотека</button>
         <button class="nav-btn" data-view="playlists">🎧 Плейлисты</button>
-        <button class="nav-btn" data-view="upload">⬆️ Загрузить трек</button>
+        <button class="nav-btn hidden" data-view="upload">⬆️ Загрузить трек</button>
+        <button class="nav-btn hidden" data-view="users">Пользователи</button>
       </nav>
     </aside>
 
@@ -113,6 +114,16 @@
       <button class="btn-accent" id="modal-play">▶ Играть</button>
       <button class="btn-ghost" id="modal-like">♡ В библиотеку</button>
       <button class="btn-ghost" id="modal-add-playlist">＋ В плейлист</button>
+    </div>
+    <div id="track-management" class="hidden">
+      <form id="track-edit-form">
+        <label class="form-row">Название <input name="title" maxlength="255" required></label>
+        <label class="form-row">Исполнитель <input name="artist" maxlength="255" required></label>
+        <label class="form-row">Текст песни <textarea name="lyrics" rows="3"></textarea></label>
+        <button class="btn-accent" type="submit">Сохранить трек</button>
+        <button class="btn-ghost" type="button" id="track-delete">Удалить трек</button>
+        <p class="auth-error" id="track-management-error" role="status"></p>
+      </form>
     </div>
   </div>
 </div>

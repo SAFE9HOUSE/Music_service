@@ -1,18 +1,19 @@
+import logging
 import os
 from typing import Optional
 
 import asyncpg
+import httpx
 import redis.asyncio as aioredis
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ["REDIS_URL"]
-JWT_SECRET = os.environ["JWT_SECRET"]
-JWT_ALG = os.getenv("JWT_ALG", "HS256")
+AUTH_URL = os.getenv("AUTH_URL", "http://auth-service:8001")
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -20,13 +21,15 @@ app = FastAPI(title="catalog-service", root_path="/api/catalog")
 
 pool: asyncpg.Pool | None = None
 redis: aioredis.Redis | None = None
+auth: httpx.AsyncClient | None = None
 
 
 @app.on_event("startup")
 async def startup():
-    global pool, redis
+    global pool, redis, auth
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
+    auth = httpx.AsyncClient(base_url=AUTH_URL, timeout=5)
 
 
 @app.on_event("shutdown")
@@ -35,6 +38,8 @@ async def shutdown():
         await pool.close()
     if redis:
         await redis.close()
+    if auth:
+        await auth.aclose()
 
 
 def ok(data=None):
@@ -53,18 +58,33 @@ async def http_exc_handler(request: Request, exc: HTTPException):
     return err(exc.status_code, exc.detail)
 
 
-def get_current_user(
+async def get_current_user(
     creds: HTTPAuthorizationCredentials | None = Depends(bearer),
 ) -> dict:
     if creds is None:
         raise HTTPException(401, "unauthorized")
     try:
-        payload = jwt.decode(creds.credentials, JWT_SECRET, algorithms=[JWT_ALG])
-    except JWTError:
-        raise HTTPException(401, "invalid token")
-    if payload.get("type") != "access":
-        raise HTTPException(401, "invalid token type")
-    return {"id": int(payload["sub"]), "email": payload["email"]}
+        response = await auth.get("/me", headers={"Authorization": f"Bearer {creds.credentials}"})
+    except httpx.RequestError:
+        raise HTTPException(503, "auth-service unavailable")
+    if response.status_code == 401:
+        raise HTTPException(401, "invalid session")
+    if response.status_code != 200:
+        raise HTTPException(503, "auth-service unavailable")
+    return response.json()["data"]
+
+
+def require_track_manager(user: dict = Depends(get_current_user)):
+    if user["role"] not in ("admin", "manager"):
+        raise HTTPException(403, "Требуется роль менеджера или администратора")
+    return user
+
+
+async def invalidate_search():
+    try:
+        await redis.incr("search:revision")
+    except RedisError:
+        logging.exception("Could not invalidate search cache")
 
 
 # ---------- Схемы ----------
@@ -77,7 +97,12 @@ class TrackIn(BaseModel):
     duration_sec: Optional[int] = None
     lyrics: Optional[str] = None
     file_path: Optional[str] = None
-    uploaded_by: Optional[int] = None
+
+
+class TrackUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    artist_name: str = Field(min_length=1, max_length=255)
+    lyrics: str | None = None
 
 
 class PlaylistIn(BaseModel):
@@ -159,9 +184,8 @@ async def get_track(track_id: int):
     return ok(dict(row))
 
 
-@app.post("/tracks")
-async def create_track(body: TrackIn):
-    # внутренний вызов от streaming-service (ФТ 2.11) — без JWT
+@app.post("/internal/tracks")
+async def create_track(body: TrackIn, user: dict = Depends(require_track_manager)):
     async with pool.acquire() as conn:
         artist_id = body.artist_id
         if not artist_id:
@@ -199,9 +223,39 @@ async def create_track(body: TrackIn):
                VALUES ($1,$2,$3,$4,$5,$6,$7)
                RETURNING id, title, artist_id, album_id""",
             artist_id, album_id, body.title,
-            body.duration_sec, body.lyrics, body.file_path, body.uploaded_by,
+            body.duration_sec, body.lyrics, body.file_path, user["id"],
         )
+    await invalidate_search()
     return ok(dict(row))
+
+
+@app.put("/tracks/{track_id}")
+async def update_track(track_id: int, body: TrackUpdate, _user: dict = Depends(require_track_manager)):
+    title, artist_name = body.title.strip(), body.artist_name.strip()
+    if not title or not artist_name:
+        raise HTTPException(400, "Укажи название и исполнителя")
+    async with pool.acquire() as conn, conn.transaction():
+        existing = await conn.fetchrow("SELECT id FROM tracks WHERE id=$1 FOR UPDATE", track_id)
+        if not existing:
+            raise HTTPException(404, "Трек не найден")
+        artist_id = await conn.fetchval("SELECT id FROM artists WHERE name=$1 ORDER BY id LIMIT 1", artist_name)
+        if artist_id is None:
+            artist_id = await conn.fetchval("INSERT INTO artists (name) VALUES ($1) RETURNING id", artist_name)
+        await conn.execute("""
+            UPDATE tracks SET title=$2, lyrics=$3,
+                album_id=CASE WHEN artist_id=$4 THEN album_id ELSE NULL END, artist_id=$4
+            WHERE id=$1
+        """, track_id, title, body.lyrics, artist_id)
+    await invalidate_search()
+    return ok({"id": track_id})
+
+
+@app.delete("/internal/tracks/{track_id}")
+async def delete_track(track_id: int, _user: dict = Depends(require_track_manager)):
+    deleted = await pool.fetchval("DELETE FROM tracks WHERE id=$1 RETURNING id", track_id)
+    if deleted is not None:
+        await invalidate_search()
+    return ok({"id": track_id})
 
 
 # ---------- Плейлисты ----------

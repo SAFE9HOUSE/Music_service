@@ -6,6 +6,8 @@ const API = '/api';
 let state = {
   token: localStorage.getItem('token') || null,
   username: localStorage.getItem('username') || null,
+  userId: null,
+  role: 'user',
   currentTrack: null,
   currentView: 'home',
   libraryIds: new Set(),   
@@ -96,6 +98,19 @@ function showApp() {
   $('#auth-screen').classList.add('hidden');
   $('#app').classList.remove('hidden');
   $('#username-display').textContent = state.username || '';
+  $('.nav-btn[data-view="upload"]').classList.toggle('hidden', !canManageTracks());
+  $('.nav-btn[data-view="users"]').classList.toggle('hidden', state.role !== 'admin');
+}
+
+function canManageTracks() {
+  return state.role === 'manager' || state.role === 'admin';
+}
+
+function setProfile(profile) {
+  state.username = profile.username;
+  state.userId = profile.id;
+  state.role = profile.role;
+  localStorage.setItem('username', profile.username);
 }
 
 $('#tab-login').onclick = () => {
@@ -118,18 +133,17 @@ $('#form-login').onsubmit = async (e) => {
     const data = await api('/auth/login', {
       method: 'POST',
       body: {
-        email: $('#login-email').value.trim(),
+        login: $('#login-email').value.trim(),
         password: $('#login-password').value,
       },
     });
     state.token = data.access_token;
     localStorage.setItem('token', state.token);
     // профиль
-    const me = await api('/auth/me');
-    state.username = me.username;
-    localStorage.setItem('username', me.username);
+    setProfile(await api('/auth/me'));
     await refreshLibraryIds();
     showApp();
+    $('.nav-btn[data-view="home"]').click();
   } catch (err) {
     $('#login-error').textContent = err.message;
   }
@@ -157,11 +171,10 @@ $('#form-register').onsubmit = async (e) => {
     });
     state.token = data.access_token;
     localStorage.setItem('token', state.token);
-    const me = await api('/auth/me');
-    state.username = me.username;
-    localStorage.setItem('username', me.username);
+    setProfile(await api('/auth/me'));
     await refreshLibraryIds();
     showApp();
+    $('.nav-btn[data-view="home"]').click();
   } catch (err) {
     $('#reg-error').textContent = err.message;
   }
@@ -171,6 +184,8 @@ $('#logout-btn').onclick = async () => {
   try { await api('/auth/logout', { method: 'POST' }); } catch (_) {}
   state.token = null;
   state.username = null;
+  state.userId = null;
+  state.role = 'user';
   localStorage.removeItem('token');
   localStorage.removeItem('username');
 
@@ -203,6 +218,7 @@ $('#logout-btn').onclick = async () => {
 // ---------- navigation ----------
 document.querySelectorAll('.nav-btn').forEach((btn) => {
   btn.onclick = () => {
+    if (btn.classList.contains('hidden')) return;
     document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     const view = btn.dataset.view;
@@ -212,6 +228,7 @@ document.querySelectorAll('.nav-btn').forEach((btn) => {
     if (view === 'library') loadLibrary();
     if (view === 'playlists') loadPlaylists();
     if (view === 'upload') loadUploadForm();
+    if (view === 'users') loadUsers();
   };
 });
 
@@ -268,6 +285,8 @@ function renderPagination(total, currentPage, limit) {
 
   $('#content').appendChild(nav);
 }
+
+const SEARCH_LIMIT = 40;
 
 $('#search-btn').onclick = doSearch;
 $('#search-input').onkeydown = (e) => { if (e.key === 'Enter') doSearch(); };
@@ -716,6 +735,84 @@ function loadUploadForm() {
   };
 }
 
+async function loadUsers() {
+  const content = $('#content');
+  const loading = el('div', 'placeholder', 'Загрузка пользователей...');
+  content.replaceChildren(loading);
+  try {
+    const users = await api('/auth/users');
+    if (loading.parentNode !== content) return;
+    const list = el('div', 'cards-grid user-management');
+    users.forEach((user) => list.appendChild(renderUserForm(user)));
+    content.replaceChildren(el('div', 'page-title', 'Пользователи'), list);
+  } catch (err) {
+    if (loading.parentNode === content) {
+      loading.textContent = err.message;
+    }
+  }
+}
+
+function renderUserForm(user) {
+  const form = el('form', 'card user-form');
+  form.innerHTML = `
+    <div class="user-account-label"></div>
+    <label class="form-row">Имя <input name="username" minlength="2" maxlength="100" required></label>
+    <label class="form-row">Новый пароль <input name="password" type="password" minlength="8" maxlength="72" autocomplete="new-password"></label>
+    <button class="btn-accent" type="submit">Сохранить</button>
+    <button class="btn-ghost" type="button">Удалить аккаунт</button>
+    <p class="auth-error" role="status"></p>`;
+  form.querySelector('.user-account-label').textContent = `${user.email} · ${user.role}`;
+  const { username, password } = form.elements;
+  const saveButton = form.querySelector('[type="submit"]');
+  const deleteButton = form.querySelector('[type="button"]');
+  const message = form.querySelector('[role="status"]');
+  const isSelf = user.id === state.userId;
+  const path = `/auth/users/${user.id}`;
+  username.value = user.username;
+  deleteButton.hidden = isSelf;
+
+  async function run(action) {
+    saveButton.disabled = true;
+    deleteButton.disabled = true;
+    message.textContent = '';
+    try {
+      await action();
+    } catch (err) {
+      message.textContent = err.message;
+    } finally {
+      saveButton.disabled = false;
+      deleteButton.disabled = false;
+    }
+  }
+
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    const body = { username: username.value.trim() };
+    if (password.value) body.password = password.value;
+    return run(async () => {
+      const updated = await api(path, { method: 'PATCH', body });
+      password.value = '';
+      if (isSelf && body.password) {
+        await $('#logout-btn').onclick();
+      } else {
+        if (isSelf) {
+          setProfile(updated);
+          showApp();
+        }
+        message.textContent = 'Сохранено';
+      }
+    });
+  };
+  deleteButton.onclick = () => {
+    if (!confirm(`Удалить аккаунт «${username.value}»?`)) return;
+    return run(async () => {
+      await api(path, { method: 'DELETE' });
+      form.remove();
+    });
+  };
+  return form;
+}
+
 // ---------- utils ----------
 function escapeHtml(s) {
   return String(s || '').replace(/[&<>"']/g, (c) => ({
@@ -731,6 +828,8 @@ function openTrackModal(t) {
   $('#modal-cover').textContent = coverLetter(t.title);
   $('#modal-lyrics').textContent = t.lyrics || 'Текст песни не указан';
   $('#track-modal').classList.remove('hidden');
+  $('#track-management').classList.toggle('hidden', !canManageTracks());
+  if (canManageTracks()) setupTrackManagement(t);
 
   $('#modal-play').onclick = () => {
     playTrack(t);
@@ -763,6 +862,48 @@ function openTrackModal(t) {
   };
 }
 
+function setupTrackManagement(track) {
+  const form = $('#track-edit-form');
+  const { title, artist, lyrics } = form.elements;
+  const saveButton = form.querySelector('[type="submit"]');
+  const deleteButton = $('#track-delete');
+  const error = $('#track-management-error');
+  title.value = track.title;
+  artist.value = track.artist_name || '';
+  lyrics.value = track.lyrics || '';
+  error.textContent = '';
+  saveButton.disabled = false;
+  deleteButton.disabled = false;
+
+  async function run(action) {
+    saveButton.disabled = true;
+    deleteButton.disabled = true;
+    error.textContent = '';
+    try {
+      await action();
+      closeTrackModal();
+      $('.nav-btn[data-view="home"]').click();
+    } catch (err) {
+      error.textContent = err.message;
+    } finally {
+      saveButton.disabled = false;
+      deleteButton.disabled = false;
+    }
+  }
+
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    return run(() => api(`/catalog/tracks/${track.id}`, {
+      method: 'PUT',
+      body: { title: title.value.trim(), artist_name: artist.value.trim(), lyrics: lyrics.value },
+    }));
+  };
+  deleteButton.onclick = () => {
+    if (!confirm(`Удалить трек «${track.title}»?`)) return;
+    return run(() => api(`/stream/tracks/${track.id}`, { method: 'DELETE' }));
+  };
+}
+
 function closeTrackModal() {
   $('#track-modal').classList.add('hidden');
 }
@@ -777,14 +918,14 @@ document.addEventListener('keydown', (e) => {
 (async function init() {
   if (state.token) {
     try {
-      const me = await api('/auth/me');
-      state.username = me.username;
+      setProfile(await api('/auth/me'));
       await refreshLibraryIds();
       showApp();
       
       const savedView = localStorage.getItem('currentView') || 'home';
-      const btn = document.querySelector(`.nav-btn[data-view="${savedView}"]`);
-      if (btn) btn.click();   
+      const btn = [...document.querySelectorAll('.nav-btn:not(.hidden)')]
+        .find((item) => item.dataset.view === savedView);
+      (btn || $('.nav-btn[data-view="home"]')).click();
     } catch (_) {
       state.token = null;
       localStorage.removeItem('token');

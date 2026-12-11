@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"github.com/tcolgate/mp3"
@@ -24,8 +25,9 @@ var (
 	rdb        *redis.Client
 	audioDir   string
 	catalogURL string
+	authURL    string
 	maxUpload  int64
-	jwtSecret  string
+	apiClient  = &http.Client{Timeout: 5 * time.Second}
 )
 
 // ---------- helpers ----------
@@ -44,9 +46,6 @@ func fail(w http.ResponseWriter, code int, msg string) {
 	})
 }
 
-// verifyJWT — простая проверка, что токен есть и не пустой.
-// Полную проверку подписи делает auth; здесь для учебного проекта достаточно
-// проверить наличие Bearer. (В проде — verify signature.)
 func bearerToken(r *http.Request) string {
 	h := r.Header.Get("Authorization")
 	if strings.HasPrefix(h, "Bearer ") {
@@ -55,37 +54,43 @@ func bearerToken(r *http.Request) string {
 	return ""
 }
 
-func requireAuth(r *http.Request) (string, bool) {
-	tok := bearerToken(r)
-	if tok == "" {
-		return "", false
+func currentUser(w http.ResponseWriter, r *http.Request, manageTracks bool) (int, bool) {
+	token := bearerToken(r)
+	if token == "" {
+		fail(w, http.StatusUnauthorized, "unauthorized")
+		return 0, false
 	}
-	return tok, true
-}
-
-func parseUserID(tokenStr string) (int, error) {
-	claims := jwt.MapClaims{}
-	tok, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
-		}
-		return []byte(jwtSecret), nil
-	})
-	if err != nil || !tok.Valid {
-		return 0, fmt.Errorf("invalid token")
-	}
-	if claims["type"] != "access" {
-		return 0, fmt.Errorf("not access token")
-	}
-	sub, ok := claims["sub"].(string)
-	if !ok {
-		return 0, fmt.Errorf("no sub")
-	}
-	id, err := strconv.Atoi(sub)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, authURL+"/me", nil)
 	if err != nil {
-		return 0, fmt.Errorf("bad sub")
+		fail(w, http.StatusServiceUnavailable, "auth-service unavailable")
+		return 0, false
 	}
-	return id, nil
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := apiClient.Do(req)
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, "auth-service unavailable")
+		return 0, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		fail(w, http.StatusUnauthorized, "invalid session")
+		return 0, false
+	}
+	var account struct {
+		Data struct {
+			ID   int    `json:"id"`
+			Role string `json:"role"`
+		} `json:"data"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&account) != nil || account.Data.ID <= 0 {
+		fail(w, http.StatusServiceUnavailable, "auth-service unavailable")
+		return 0, false
+	}
+	if manageTracks && account.Data.Role != "admin" && account.Data.Role != "manager" {
+		fail(w, http.StatusForbidden, "Требуется роль менеджера или администратора")
+		return 0, false
+	}
+	return account.Data.ID, true
 }
 
 // ---------- health ----------
@@ -141,8 +146,7 @@ func downloadTrack(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid track id")
 		return
 	}
-	if _, ok := requireAuth(r); !ok {
-		fail(w, 401, "unauthorized")
+	if _, authorized := currentUser(w, r, false); !authorized {
 		return
 	}
 
@@ -190,7 +194,6 @@ type catalogTrackReq struct {
 	Duration   int    `json:"duration_sec,omitempty"`
 	Lyrics     string `json:"lyrics,omitempty"`
 	FilePath   string `json:"file_path"`
-	UploadedBy int    `json:"uploaded_by"`
 }
 
 func uploadTrack(w http.ResponseWriter, r *http.Request) {
@@ -198,14 +201,8 @@ func uploadTrack(w http.ResponseWriter, r *http.Request) {
 		fail(w, 405, "method not allowed")
 		return
 	}
-	tok, okAuth := requireAuth(r)
-	if !okAuth {
-		fail(w, 401, "unauthorized")
-		return
-	}
-	userID, err := parseUserID(tok)
-	if err != nil {
-		fail(w, 401, "invalid token")
+	userID, authorized := currentUser(w, r, true)
+	if !authorized {
 		return
 	}
 
@@ -292,12 +289,16 @@ func uploadTrack(w http.ResponseWriter, r *http.Request) {
 		Duration:   duration,
 		Lyrics:     lyrics,
 		FilePath:   fullPath,
-		UploadedBy: userID,
 	}
 	body, _ := json.Marshal(payload)
-	req, _ := http.NewRequest("POST", catalogURL+"/tracks", strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, catalogURL+"/internal/tracks", strings.NewReader(string(body)))
+	if err != nil {
+		fail(w, 502, "catalog-service unavailable")
+		return
+	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	req.Header.Set("Authorization", r.Header.Get("Authorization"))
+	resp, err := apiClient.Do(req)
 	if err != nil {
 		fail(w, 502, "catalog-service unavailable")
 		return
@@ -372,37 +373,49 @@ func deleteTrack(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid track id")
 		return
 	}
-	tok, okAuth := requireAuth(r)
-	if !okAuth {
-		fail(w, 401, "unauthorized")
-		return
-	}
-	userID, err := parseUserID(tok)
-	if err != nil {
-		fail(w, 401, "invalid token")
+	if _, authorized := currentUser(w, r, true); !authorized {
 		return
 	}
 
 	ctx := r.Context()
 	var path string
-	var ownerID int
-	err = db.QueryRow(ctx,
-		"SELECT path, owner_id FROM track_files WHERE track_id=$1", trackID,
-	).Scan(&path, &ownerID)
-	if err != nil {
-		fail(w, 404, "track not found")
+	err = db.QueryRow(ctx, "SELECT path FROM track_files WHERE track_id=$1", trackID).Scan(&path)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		fail(w, 500, "db error")
 		return
 	}
-	if ownerID != userID {
-		fail(w, 403, "forbidden")
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, catalogURL+"/internal/tracks/"+strconv.Itoa(trackID), nil)
+	if err != nil {
+		fail(w, 502, "catalog-service unavailable")
 		return
+	}
+	req.Header.Set("Authorization", r.Header.Get("Authorization"))
+	resp, err := apiClient.Do(req)
+	if err != nil {
+		fail(w, 502, "catalog-service unavailable")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		fail(w, resp.StatusCode, "Недостаточно прав для удаления трека")
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		fail(w, 502, "catalog-service unavailable")
+		return
+	}
+	if path != "" {
+		for _, file := range []string{path, path + coverSuffix} {
+			if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fail(w, 500, "Не удалось удалить файл трека")
+				return
+			}
+		}
 	}
 	if _, err := db.Exec(ctx, "DELETE FROM track_files WHERE track_id=$1", trackID); err != nil {
 		fail(w, 500, "db error")
 		return
 	}
-	os.Remove(path)
-	os.Remove(path + coverSuffix)
 	rdb.Del(ctx, fmt.Sprintf("plays:%d", trackID))
 	ok(w, map[string]string{"message": "deleted"})
 }
@@ -439,7 +452,10 @@ func main() {
 	if catalogURL == "" {
 		catalogURL = "http://catalog-service:8002"
 	}
-	jwtSecret = os.Getenv("JWT_SECRET")
+	authURL = os.Getenv("AUTH_URL")
+	if authURL == "" {
+		authURL = "http://auth-service:8001"
+	}
 	mb := os.Getenv("MAX_UPLOAD_MB")
 	maxMB := int64(50)
 	if mb != "" {

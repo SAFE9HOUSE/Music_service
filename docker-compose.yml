@@ -39,6 +39,7 @@ services:
       JWT_ALG: HS256
       ACCESS_TTL_MIN: 15
       REFRESH_TTL_DAYS: 7
+      ENABLE_DEMO_ACCOUNTS: ${ENABLE_DEMO_ACCOUNTS:-1}
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -50,8 +51,7 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/catalog_db
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET: ${JWT_SECRET}
-      JWT_ALG: HS256
+      AUTH_URL: http://auth-service:8001
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -76,9 +76,8 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/streaming_db
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET: ${JWT_SECRET}
-      JWT_ALG: HS256
       CATALOG_URL: http://catalog-service:8002
+      AUTH_URL: http://auth-service:8001
       AUDIO_DIR: /data/audio
       MAX_UPLOAD_MB: 50
     volumes:
@@ -92,7 +91,7 @@ services:
     image: nginx:1.27-alpine
     container_name: music-gateway
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     volumes:
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ./frontend:/usr/share/nginx/html:ro

@@ -67,7 +67,8 @@ async def search(
 
     q = q.strip()
     # ФТ 3.8 — кэш в Redis (ключ по ТЗ 7.3: search:<тип>:<запрос>)
-    cache_key = f"search:{type}:{q.lower()}:{page}:{limit}"
+    revision = await redis.get("search:revision") or "0"
+    cache_key = f"search:results:{revision}:{type}:{q.lower()}:{page}:{limit}"
     cached = await redis.get(cache_key)
     if cached:
         return ok(json.loads(cached))

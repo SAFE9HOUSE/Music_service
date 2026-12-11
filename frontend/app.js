@@ -191,15 +191,17 @@ $('#logout-btn').onclick = async () => {
 
   // остановить музыку и сбросить плеер
   audio.pause();
-  audio.src = '';
   state.currentTrack = null;
+  audio.removeAttribute('src');
+  audio.load();
   state.queue = [];
   state.queueIndex = -1;
   $('#player-title').textContent = 'Ничего не играет';
   $('#player-artist').textContent = '';
   $('#player-cover').textContent = '♪';
   $('#player-cover').style.background = 'var(--accent-grad)';
-  $('#play-pause').textContent = '▶';
+  setPlaybackButton(false);
+  $('#player-error').textContent = '';
   $('#seek').value = 0;
   $('#current-time').textContent = '0:00';
   $('#duration').textContent = '0:00';
@@ -350,6 +352,23 @@ function renderSearchPagination(total, page, onPageChange) {
 }
 
 // ---------- render: tracks ----------
+function renderTrackCover(cover, track, lazy = false) {
+  cover.style.background = coverGradient(track.id);
+  cover.textContent = coverLetter(track.title);
+
+  const image = el('img', 'track-cover-image');
+  image.alt = '';
+  if (lazy) image.loading = 'lazy';
+  image.onload = () => {
+    if (image.parentNode !== cover) return;
+    cover.replaceChildren(image);
+    image.classList.add('loaded');
+  };
+  image.onerror = () => image.remove();
+  cover.appendChild(image);
+  image.src = `${API}/stream/tracks/${track.id}/cover`;
+}
+
 function renderTracks(tracks) {
   if (!tracks.length) {
     $('#content').innerHTML = '<div class="placeholder">Ничего не найдено</div>';
@@ -359,24 +378,14 @@ function renderTracks(tracks) {
   tracks.forEach((t) => {
     const card = el('div', 'card');
     card.innerHTML = `
-      <div class="card-cover" style="background:${coverGradient(t.id)}">${escapeHtml(coverLetter(t.title))}</div>
+      <div class="card-cover"></div>
       <div class="card-title">${escapeHtml(t.title)}</div>
       <div class="card-sub">${escapeHtml(t.artist_name || '')}</div>
       <div class="card-actions">
         <button class="play-btn" title="Играть">▶</button>
         <button class="like-btn" title="В библиотеку">♡</button>
       </div>`;
-    const cover = card.querySelector('.card-cover');
-    const image = el('img', 'track-cover-image');
-    image.alt = '';
-    image.loading = 'lazy';
-    image.onload = () => {
-      cover.replaceChildren(image);
-      image.classList.add('loaded');
-    };
-    image.onerror = () => image.remove();
-    image.src = `${API}/stream/tracks/${t.id}/cover`;
-    cover.appendChild(image);
+    renderTrackCover(card.querySelector('.card-cover'), t, true);
 
     card.querySelector('.play-btn').onclick = (e) => {
       e.stopPropagation();
@@ -467,6 +476,30 @@ async function loadAlbum(id) {
 const audio = $('#audio');
 let seeking = false;
 
+function setPlaybackButton(playing) {
+  const button = $('#play-pause');
+  button.textContent = playing ? '⏸' : '▶';
+  button.setAttribute('aria-label', playing ? 'Поставить на паузу' : 'Воспроизвести');
+}
+
+function showPlaybackError() {
+  audio.pause();
+  setPlaybackButton(false);
+  $('#player-error').textContent = 'Не удалось воспроизвести трек';
+}
+
+async function playAudio() {
+  const track = state.currentTrack;
+  $('#player-error').textContent = '';
+  if (audio.error) audio.load();
+  try {
+    await audio.play();
+  } catch (err) {
+    // Changing tracks or pausing can cancel an in-progress play request.
+    if (err.name !== 'AbortError' && track === state.currentTrack) showPlaybackError();
+  }
+}
+
 function playTrack(t, queue = null, index = 0) {
   state.currentTrack = t;
   if (queue && queue.length) {
@@ -479,16 +512,15 @@ function playTrack(t, queue = null, index = 0) {
 
   $('#player-title').textContent = t.title;
   $('#player-artist').textContent = t.artist_name || '';
-  $('#player-cover').style.background = coverGradient(t.id);
-  $('#player-cover').textContent = coverLetter(t.title);
+  renderTrackCover($('#player-cover'), t);
 
   $('#seek').value = 0;
   $('#current-time').textContent = '0:00';
   $('#duration').textContent = '0:00';
 
   audio.src = `${API}/stream/tracks/${t.id}/stream`;
-  audio.play().catch(() => {});
-  $('#play-pause').textContent = '⏸';
+  setPlaybackButton(false);
+  playAudio();
 
   localStorage.setItem('currentTrack', JSON.stringify(t));
   localStorage.setItem('queue', JSON.stringify(state.queue));
@@ -508,9 +540,19 @@ $('#player-info').onclick = async () => {
 };
 
 $('#play-pause').onclick = () => {
-  if (!audio.src) return;
-  if (audio.paused) { audio.play(); $('#play-pause').textContent = '⏸'; }
-  else { audio.pause(); $('#play-pause').textContent = '▶'; }
+  if (!state.currentTrack) return;
+  if (audio.paused) playAudio();
+  else audio.pause();
+};
+
+audio.onplaying = () => {
+  if (audio.paused || audio.error) return;
+  setPlaybackButton(true);
+  $('#player-error').textContent = '';
+};
+audio.onpause = () => setPlaybackButton(false);
+audio.onerror = () => {
+  if (state.currentTrack && audio.error) showPlaybackError();
 };
 
 $('#prev-btn').onclick = () => {
@@ -550,11 +592,10 @@ audio.onloadedmetadata = () => {
   $('#current-time').textContent = '0:00';
 };
 audio.onended = () => {
+  setPlaybackButton(false);
   if (state.queue && state.queueIndex >= 0 && state.queueIndex < state.queue.length - 1) {
     const next = state.queue[state.queueIndex + 1];
     playTrack(next, state.queue, state.queueIndex + 1);
-  } else {
-    $('#play-pause').textContent = '▶';
   }
 };
 
@@ -692,6 +733,8 @@ async function loadPlaylist(id) {
 }
 
 // ---------- upload ----------
+const COVER_LIMIT = 5 * 1024 * 1024;
+
 function loadUploadForm() {
   $('#content').innerHTML = `
     <div class="page-title">⬆️ Загрузить трек</div>
@@ -700,17 +743,48 @@ function loadUploadForm() {
       <div class="form-row"><label>Исполнитель</label><input id="up-artist" required></div>
       <div class="form-row"><label>Текст песни (опционально)</label><textarea id="up-lyrics" rows="3"></textarea></div>
       <div class="form-row"><label>Файл (mp3, flac, wav, ≤50 МБ)</label><input type="file" id="up-file" accept=".mp3,.flac,.wav" required></div>
-      <div class="form-row"><label for="up-cover">Обложка (необязательно, JPG или PNG до 5 МБ)</label><input type="file" id="up-cover" accept="image/jpeg,image/png,.jpg,.jpeg,.png"></div>
+      <div class="form-row">
+        <label for="up-cover">Обложка (необязательно, JPG или PNG до 5 МБ)</label>
+        <input type="file" id="up-cover" accept="image/jpeg,image/png,.jpg,.jpeg,.png">
+        <div id="up-cover-preview"></div>
+        <p class="auth-error" id="up-cover-error" role="status"></p>
+      </div>
       <div class="checkbox-row"><input type="checkbox" id="up-rights"><label for="up-rights">Подтверждаю наличие прав на публикацию</label></div>
       <p class="auth-error" id="up-error" style="text-align:left; margin-bottom:10px"></p>
       <button type="submit" class="btn-accent">Загрузить</button>
     </form>`;
+  const coverInput = $('#up-cover');
+  const preview = $('#up-cover-preview');
+  const coverError = $('#up-cover-error');
+  coverInput.onchange = async () => {
+    const file = coverInput.files[0];
+    preview.replaceChildren();
+    coverError.textContent = '';
+    if (!file || file.size > COVER_LIMIT) {
+      if (file) coverError.textContent = 'Обложка должна быть не больше 5 МБ';
+      return;
+    }
+
+    const image = el('img', 'upload-cover-preview');
+    image.alt = 'Предпросмотр обложки';
+    const url = URL.createObjectURL(file);
+    try {
+      image.src = url;
+      await image.decode();
+      if (coverInput.files[0] === file) preview.replaceChildren(image);
+    } catch (_) {
+      if (coverInput.files[0] === file) coverError.textContent = 'Не удалось открыть изображение';
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
+
   $('#upload-form').onsubmit = async (e) => {
     e.preventDefault();
     $('#up-error').textContent = '';
     if (!$('#up-rights').checked) { $('#up-error').textContent = 'Подтвердите права'; return; }
-    const cover = $('#up-cover').files[0];
-    if (cover && cover.size > 5 * 1024 * 1024) {
+    const cover = coverInput.files[0];
+    if (cover && cover.size > COVER_LIMIT) {
       $('#up-error').textContent = 'Обложка должна быть не больше 5 МБ';
       return;
     }
@@ -947,8 +1021,7 @@ document.addEventListener('keydown', (e) => {
       state.currentTrack = t;
       $('#player-title').textContent = t.title;
       $('#player-artist').textContent = t.artist_name || '';
-      $('#player-cover').style.background = coverGradient(t.id);
-      $('#player-cover').textContent = coverLetter(t.title);
+      renderTrackCover($('#player-cover'), t);
       audio.src = `${API}/stream/tracks/${t.id}/stream`;
 
       const savedTime = parseFloat(localStorage.getItem('currentTime') || '0');
